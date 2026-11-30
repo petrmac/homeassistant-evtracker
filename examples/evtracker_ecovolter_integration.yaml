@@ -51,6 +51,35 @@ input_number:
     icon: mdi:transmission-tower
     mode: box
 
+  # Energy carried over when a daily utility meter resets at midnight
+  # during an active session. Session energy = carry + (current - start).
+  evtracker_carry_self_energy:
+    name: "EV Tracker - Carry Self Energy"
+    min: 0
+    max: 100000
+    step: 0.001
+    unit_of_measurement: "kWh"
+    icon: mdi:solar-power
+    mode: box
+
+  evtracker_carry_grid_high:
+    name: "EV Tracker - Carry Grid VT"
+    min: 0
+    max: 100000
+    step: 0.001
+    unit_of_measurement: "kWh"
+    icon: mdi:transmission-tower
+    mode: box
+
+  evtracker_carry_grid_low:
+    name: "EV Tracker - Carry Grid NT"
+    min: 0
+    max: 100000
+    step: 0.001
+    unit_of_measurement: "kWh"
+    icon: mdi:transmission-tower
+    mode: box
+
 input_boolean:
   evtracker_session_active:
     name: "EV Tracker - Session Active"
@@ -67,7 +96,8 @@ template:
           {% if is_state('input_boolean.evtracker_session_active', 'on') %}
             {% set current = states('sensor.ecovolter_energy_daily_self_3') | float(0) %}
             {% set start = states('input_number.evtracker_start_self_energy') | float(0) %}
-            {{ (current - start) | round(3) }}
+            {% set carry = states('input_number.evtracker_carry_self_energy') | float(0) %}
+            {{ (carry + current - start) | round(3) }}
           {% else %}
             0
           {% endif %}
@@ -80,7 +110,8 @@ template:
           {% if is_state('input_boolean.evtracker_session_active', 'on') %}
             {% set current = states('sensor.ecovolter_energy_daily_grid_high_2') | float(0) %}
             {% set start = states('input_number.evtracker_start_grid_high') | float(0) %}
-            {{ (current - start) | round(3) }}
+            {% set carry = states('input_number.evtracker_carry_grid_high') | float(0) %}
+            {{ (carry + current - start) | round(3) }}
           {% else %}
             0
           {% endif %}
@@ -93,7 +124,8 @@ template:
           {% if is_state('input_boolean.evtracker_session_active', 'on') %}
             {% set current = states('sensor.ecovolter_energy_daily_grid_low_2') | float(0) %}
             {% set start = states('input_number.evtracker_start_grid_low') | float(0) %}
-            {{ (current - start) | round(3) }}
+            {% set carry = states('input_number.evtracker_carry_grid_low') | float(0) %}
+            {{ (carry + current - start) | round(3) }}
           {% else %}
             0
           {% endif %}
@@ -104,9 +136,9 @@ template:
         device_class: energy
         state: >
           {% if is_state('input_boolean.evtracker_session_active', 'on') %}
-            {% set solar = states('sensor.evtracker_session_solar_energy') | float(0) %}
-            {% set vt = states('sensor.evtracker_session_grid_vt_energy') | float(0) %}
-            {% set nt = states('sensor.evtracker_session_grid_nt_energy') | float(0) %}
+            {% set solar = states('sensor.ev_tracker_session_solar_energy') | float(0) %}
+            {% set vt = states('sensor.ev_tracker_session_grid_vt_energy') | float(0) %}
+            {% set nt = states('sensor.ev_tracker_session_grid_nt_energy') | float(0) %}
             {{ (solar + vt + nt) | round(3) }}
           {% else %}
             0
@@ -116,8 +148,8 @@ template:
         unique_id: evtracker_session_solar_pct
         unit_of_measurement: "%"
         state: >
-          {% set solar = states('sensor.evtracker_session_solar_energy') | float(0) %}
-          {% set total = states('sensor.evtracker_session_total_energy') | float(0) %}
+          {% set solar = states('sensor.ev_tracker_session_solar_energy') | float(0) %}
+          {% set total = states('sensor.ev_tracker_session_total_energy') | float(0) %}
           {% if total > 0 %}
             {{ ((solar / total) * 100) | round(1) }}
           {% else %}
@@ -131,7 +163,7 @@ template:
           {% if is_state('input_boolean.evtracker_session_active', 'on') %}
             {% set start = states('input_datetime.evtracker_session_start') %}
             {% if start not in ['unknown', 'unavailable'] %}
-              {{ ((now() - strptime(start, '%Y-%m-%d %H:%M:%S')).total_seconds() / 60) | round(0) }}
+              {{ ((now().replace(tzinfo=None) - strptime(start, '%Y-%m-%d %H:%M:%S')).total_seconds() / 60) | round(0) }}
             {% else %}
               0
             {% endif %}
@@ -178,6 +210,15 @@ automation:
         data:
           value: "{{ states('sensor.ecovolter_energy_daily_grid_low_2') | float(0) }}"
 
+      - service: input_number.set_value
+        target:
+          entity_id:
+            - input_number.evtracker_carry_self_energy
+            - input_number.evtracker_carry_grid_high
+            - input_number.evtracker_carry_grid_low
+        data:
+          value: 0
+
       - service: input_boolean.turn_on
         target:
           entity_id: input_boolean.evtracker_session_active
@@ -186,6 +227,63 @@ automation:
         data:
           name: "EV Tracker"
           message: "Charging session started - recording utility meter values"
+          entity_id: binary_sensor.ecovolter_is_charging
+
+  # ============================================================================
+  # Midnight carry-over - daily utility meters reset to 0 at 00:00. Without this,
+  # a session spanning midnight is logged with only the post-midnight energy.
+  # On a drop of a meter during an active session, bank (old - start) into the
+  # carry-over and re-base start to the new (reset) value.
+  # ============================================================================
+  - id: evtracker_session_meter_reset
+    alias: "EV Tracker - Session Meter Reset Carry-over"
+    description: "Keep session energy correct when daily meters reset mid-session"
+    mode: queued
+    trigger:
+      - platform: state
+        entity_id: sensor.ecovolter_energy_daily_self_3
+        variables:
+          start_entity: input_number.evtracker_start_self_energy
+          carry_entity: input_number.evtracker_carry_self_energy
+      - platform: state
+        entity_id: sensor.ecovolter_energy_daily_grid_high_2
+        variables:
+          start_entity: input_number.evtracker_start_grid_high
+          carry_entity: input_number.evtracker_carry_grid_high
+      - platform: state
+        entity_id: sensor.ecovolter_energy_daily_grid_low_2
+        variables:
+          start_entity: input_number.evtracker_start_grid_low
+          carry_entity: input_number.evtracker_carry_grid_low
+    condition:
+      - condition: state
+        entity_id: input_boolean.evtracker_session_active
+        state: "on"
+      # A real reset: both values numeric and the meter went down
+      - condition: template
+        value_template: >
+          {{ trigger.from_state is not none and trigger.to_state is not none
+             and is_number(trigger.from_state.state) and is_number(trigger.to_state.state)
+             and trigger.to_state.state | float < trigger.from_state.state | float }}
+    action:
+      - service: input_number.set_value
+        target:
+          entity_id: "{{ carry_entity }}"
+        data:
+          value: >
+            {{ (states(carry_entity) | float(0)
+                + trigger.from_state.state | float - states(start_entity) | float(0)) | round(3) }}
+      - service: input_number.set_value
+        target:
+          entity_id: "{{ start_entity }}"
+        data:
+          value: "{{ trigger.to_state.state | float }}"
+      - service: logbook.log
+        data:
+          name: "EV Tracker"
+          message: >
+            Meter {{ trigger.entity_id }} reset mid-session
+            ({{ trigger.from_state.state }} → {{ trigger.to_state.state }} kWh), carried over
           entity_id: binary_sensor.ecovolter_is_charging
 
   # ============================================================================
@@ -212,15 +310,18 @@ automation:
           solar_energy: >
             {% set current = states('sensor.ecovolter_energy_daily_self_3') | float(0) %}
             {% set start = states('input_number.evtracker_start_self_energy') | float(0) %}
-            {{ (current - start) | round(3) }}
+            {% set carry = states('input_number.evtracker_carry_self_energy') | float(0) %}
+            {{ (carry + current - start) | round(3) }}
           grid_vt: >
             {% set current = states('sensor.ecovolter_energy_daily_grid_high_2') | float(0) %}
             {% set start = states('input_number.evtracker_start_grid_high') | float(0) %}
-            {{ (current - start) | round(3) }}
+            {% set carry = states('input_number.evtracker_carry_grid_high') | float(0) %}
+            {{ (carry + current - start) | round(3) }}
           grid_nt: >
             {% set current = states('sensor.ecovolter_energy_daily_grid_low_2') | float(0) %}
             {% set start = states('input_number.evtracker_start_grid_low') | float(0) %}
-            {{ (current - start) | round(3) }}
+            {% set carry = states('input_number.evtracker_carry_grid_low') | float(0) %}
+            {{ (carry + current - start) | round(3) }}
           grid_total: "{{ (grid_vt | float + grid_nt | float) | round(3) }}"
           total_energy: "{{ (solar_energy | float + grid_vt | float + grid_nt | float) | round(3) }}"
           # Determine primary energy source
@@ -323,6 +424,15 @@ automation:
           entity_id: input_number.evtracker_start_grid_low
         data:
           value: "{{ states('sensor.ecovolter_energy_daily_grid_low_2') | float(0) }}"
+      - service: input_number.set_value
+        target:
+          entity_id:
+            - input_number.evtracker_carry_self_energy
+            - input_number.evtracker_carry_grid_high
+            - input_number.evtracker_carry_grid_low
+        data:
+          value: 0
+
       - service: input_boolean.turn_on
         target:
           entity_id: input_boolean.evtracker_session_active
